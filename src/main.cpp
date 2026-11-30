@@ -2,7 +2,7 @@
 // Descripción: Mide el nivel de agua y lo muestra en una pantalla LCD, con alarma de buzzer y LEDs. Al iniciar, tres pulsadores permiten configurar las distancias vacío y lleno; GPIO 27 también silencia la alarma durante la medición.
 // Autor: Klaus Naumann
 // Fecha: 2024-06-15
-// Version: 0.4
+// Version: 0.6
 // Licencia: MIT License
 
 // Funcionalidades:
@@ -13,6 +13,7 @@
 // - LED verde intermitente cuando se detecta un aumento reciente del nivel
 // - Configuración inicial de las distancias vacío y lleno con tres pulsadores
 // - GPIO 27 acepta la configuración y silencia la alarma durante la medición
+// - API HTTP por WiFi para consultar el nivel actual desde una app Android
 // - Se agragaron 3 botones para configurar las distancias vacío y lleno, y un botón para aceptar la configuración. El botón de GPIO 27 silencia la alarma durante la medición.
 // - El led verde parpadeará cuando se detecte un aumento reciente del nivel, indicando que el nivel está subiendo. Esto es útil para monitorear el llenado del tanque y detectar cambios en tiempo real.
 
@@ -21,6 +22,10 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <stdio.h>
+#include "secrets.h"
 
 const int TRIG = 5; // GPIO 5 
 const int ECHO = 18; // GPIO 4
@@ -39,11 +44,13 @@ const unsigned long INTERVALO_PARPADEO_MS = 500;
 const unsigned long ANTIRREBOTE_BOTON_MS = 30;
 const unsigned long TIEMPO_RETENCION_LLENADO_MS = 1500;
 const float UMBRAL_INCREMENTO_NIVEL_PCT = 5.0;
+const unsigned long INTERVALO_RECONEXION_WIFI_MS = 10000;
 
 unsigned long ultimoCambioAlarma = 0;
 unsigned long ultimoCambioLecturaBoton = 0;
 unsigned long ultimoIncrementoNivel = 0;
 unsigned long ultimoCambioLedVerde = 0;
+unsigned long ultimoIntentoReconexionWifi = 0;
 bool alarmaEncendida = false;
 bool nivelCriticoActual = false;
 bool buzzerSilenciado = false;
@@ -52,9 +59,98 @@ bool botonPresionado = false;
 bool nivelAnteriorDisponible = false;
 bool llenadoDetectado = false;
 bool ledVerdeIntermitente = false;
+bool servidorApiIniciado = false;
 float nivelAnteriorPorcentaje = 0.0;
+float nivelPorcentajeActual = 0.0;
+long distanciaActualCm = 0;
+bool lecturaNivelValida = false;
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);
+WebServer servidor(80);
+
+void responderNivel() {
+  servidor.sendHeader("Cache-Control", "no-store");
+  servidor.sendHeader("Access-Control-Allow-Origin", "*");
+  if (!lecturaNivelValida) {
+    servidor.send(503, "application/json",
+                  "{\"valido\":false,\"nivel_porcentaje\":null,"
+                  "\"distancia_cm\":null}");
+    return;
+  }
+
+  char respuesta[100];
+  snprintf(respuesta, sizeof(respuesta),
+           "{\"valido\":true,\"nivel_porcentaje\":%.1f,"
+           "\"distancia_cm\":%ld}",
+           nivelPorcentajeActual, distanciaActualCm);
+  servidor.send(200, "application/json", respuesta);
+}
+
+void iniciarWifiApi() {
+  servidor.on("/api/nivel", HTTP_GET, responderNivel);
+  servidor.on("/", HTTP_GET, []() {
+    servidor.send(200, "text/plain", "API de nivel: GET /api/nivel");
+  });
+  servidor.onNotFound([]() {
+    servidor.send(404, "application/json", "{\"error\":\"no_encontrado\"}");
+  });
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.println("Conectando a WiFi...");
+
+  unsigned long inicioConexion = millis();
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - inicioConexion < 12000) {
+    delay(250);
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    servidor.begin();
+    servidorApiIniciado = true;
+    Serial.print("API lista: http://");
+    Serial.print(WiFi.localIP());
+    Serial.println("/api/nivel");
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi conectado");
+    lcd.setCursor(0, 1);
+    lcd.print(WiFi.localIP());
+    delay(2000);
+    lcd.clear();
+  } else {
+    Serial.println("No se pudo conectar a WiFi; se reintentara.");
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi sin conexion");
+    delay(1500);
+    lcd.clear();
+  }
+  ultimoIntentoReconexionWifi = millis();
+}
+
+void actualizarWifiApi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!servidorApiIniciado) {
+      servidor.begin();
+      servidorApiIniciado = true;
+      Serial.print("API lista: http://");
+      Serial.print(WiFi.localIP());
+      Serial.println("/api/nivel");
+    }
+    return;
+  }
+
+  unsigned long ahora = millis();
+  if (ahora - ultimoIntentoReconexionWifi >=
+      INTERVALO_RECONEXION_WIFI_MS) {
+    ultimoIntentoReconexionWifi = ahora;
+    Serial.println("WiFi desconectado; intentando reconectar.");
+    WiFi.reconnect();
+  }
+}
 
 void actualizarBotonSilencio() {
   bool lecturaBoton = digitalRead(BOTON_ACEPTAR_SILENCIO) == LOW;
@@ -224,6 +320,7 @@ void setup() {
   lcd.init();
   lcd.backlight();
   configurarDistancias();
+  iniciarWifiApi();
   lcd.setCursor(0, 0);
   lcd.print("Dist: -- cm");
   lcd.setCursor(0, 1);
@@ -231,6 +328,7 @@ void setup() {
 }
 
 void loop() {
+  actualizarWifiApi();
   digitalWrite(TRIG, LOW);
   delayMicroseconds(2);
   digitalWrite(TRIG, HIGH);
@@ -247,6 +345,7 @@ void loop() {
   lcd.setCursor(0, 1);
   lcd.print("                ");
   if (duracion == 0) {
+    lecturaNivelValida = false;
     lcd.setCursor(0, 0);
     lcd.print("Sin lectura");
     lcd.setCursor(0, 1);
@@ -265,6 +364,9 @@ void loop() {
     } else if (nivelPorcentaje > 100.0) {
       nivelPorcentaje = 100.0;
     }
+    distanciaActualCm = distancia;
+    nivelPorcentajeActual = nivelPorcentaje;
+    lecturaNivelValida = true;
 
     lcd.setCursor(0, 0);
     lcd.print("Dist: ");
@@ -286,6 +388,9 @@ void loop() {
 
   for (int i = 0; i < 50; i++) {
     actualizarBotonSilencio();
+    if (WiFi.status() == WL_CONNECTED && servidorApiIniciado) {
+      servidor.handleClient();
+    }
     delay(10);
   }
 }
