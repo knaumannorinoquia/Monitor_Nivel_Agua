@@ -1,0 +1,304 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <WiFi.h>
+#include "secrets.h"
+
+
+// Programa Monitor de Nivel de Agua para Tanque 
+// Fecha: 25/11/26 - Version: 0.2
+// Funcionalidades:
+// 1.- Medir nivel de agua con sensor ultrasonico JSN-SR04 
+// 2.- Mostrar datos (distancia y % nivel de agua) en pantalla LCD 16x2
+// 3.- Encendido Led VERDE entre 100% y 75%
+// 4.- Encendido Led AMARILLO entre 75% y 35%
+// 5.- Encendido Led ROJO entre 35% y 10%
+// 6.- Activar buzzer intermitente por debajo de 10%
+// 7.- Conexión a red WiFi con IP estática y reconexión automática cada 10 segundos si se pierde la conexión
+// 8.- Mostrar estado de conexión WiFi en pantalla LCD cada 5 segundos
+// 9.- Reconexión automática a la red WiFi si se pierde la conexión
+// 10.- Credenciales de red WiFi almacenadas en archivo "secrets.h" para mayor seguridad
+
+
+// Configuración de la pantalla LCD 16x2 con I2C (Dirección común: 0x27 o 0x3F)
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// Definición de pines para el sensor ultrasónico JSN-SR04
+const int trigPin = 5;
+const int echoPin = 18;
+
+// Definición de pines para LEDs y Buzzer
+const int ledVerde = 19;
+const int ledAmarillo = 23;
+const int ledRojo = 4;
+const int buzzerPin = 15;
+
+// Calibración de las medidas del tanque (en centímetros)
+// Ajusta estos valores según las dimensiones físicas de tu tanque
+const float distanciaVacio = 100.0; // Distancia desde el sensor hasta el fondo (0%)
+const float distanciaLleno = 10.0;  // Distancia desde el sensor hasta el nivel máximo (100%)
+
+const unsigned long sensorTimeoutUs = 30000;
+const unsigned long intervaloLecturaMs = 1000;
+const unsigned long intervaloAlarmaMs = 500;
+const unsigned long intervaloReconexionMs = 10000;
+const unsigned long intervaloLCDWifiMs = 5000;
+const int cantidadLecturas = 5;
+
+unsigned long ultimoMuestreo = 0;
+unsigned long ultimoCambioAlarma = 0;
+unsigned long ultimoIntentoWifi = 0;
+unsigned long ultimoCambioLCD = 0;
+bool alarmaActiva = false;
+bool lecturaValida = false;
+bool mostrarDistanciaLCD = true;
+wl_status_t estadoWifiAnterior = WL_IDLE_STATUS;
+float distanciaFiltrada = distanciaVacio;
+
+IPAddress ipEstatica(150, 186, 213, 199);
+IPAddress gateway(150, 186, 213, 1);
+IPAddress subnet(255, 255, 254, 0);
+IPAddress dnsPrincipal(8, 8, 8, 8);
+
+float calcularPorcentaje(float distancia);
+
+void conectarWifi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    return;
+  }
+
+  unsigned long ahora = millis();
+  if (ahora - ultimoIntentoWifi < intervaloReconexionMs) {
+    return;
+  }
+
+  ultimoIntentoWifi = ahora;
+  Serial.println("WiFi desconectado. Intentando reconexion...");
+  WiFi.disconnect(false, false);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+}
+
+void mostrarEstadoWifiLCD() {
+  lcd.setCursor(0, 1);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    lcd.print("WiFi:OK ");
+    lcd.print(WiFi.localIP());
+  } else {
+    lcd.print("WiFi:RECONECTANDO");
+  }
+}
+
+void actualizarFilaLCD() {
+  if (!lecturaValida) {
+    lcd.setCursor(0, 0);
+    lcd.print("Sin lectura     ");
+    mostrarEstadoWifiLCD();
+    return;
+  }
+
+  float porcentaje = calcularPorcentaje(distanciaFiltrada);
+
+  lcd.setCursor(0, 0);
+  lcd.print("Nivel: ");
+  lcd.print((int)porcentaje);
+  lcd.print("%   ");
+
+  if (mostrarDistanciaLCD) {
+    lcd.setCursor(0, 1);
+    lcd.print("Dist: ");
+    lcd.print(distanciaFiltrada, 1);
+    lcd.print(" cm    ");
+  } else {
+    mostrarEstadoWifiLCD();
+  }
+}
+
+float leerDistancia() {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+
+  unsigned long duracion = pulseIn(echoPin, HIGH, sensorTimeoutUs);
+  if (duracion == 0) {
+    return -1.0;
+  }
+
+  float distancia = duracion * 0.034 / 2.0;
+  if (distancia <= 0.0 || distancia > distanciaVacio) {
+    return -1.0;
+  }
+
+  return distancia;
+}
+
+float obtenerMediana() {
+  float lecturas[cantidadLecturas];
+  int validas = 0;
+
+  for (int i = 0; i < cantidadLecturas; i++) {
+    float lectura = leerDistancia();
+    if (lectura > 0.0) {
+      lecturas[validas] = lectura;
+      validas++;
+    }
+    delay(60);
+  }
+
+  if (validas == 0) {
+    return -1.0;
+  }
+
+  for (int i = 1; i < validas; i++) {
+    float valor = lecturas[i];
+    int j = i - 1;
+    while (j >= 0 && lecturas[j] > valor) {
+      lecturas[j + 1] = lecturas[j];
+      j--;
+    }
+    lecturas[j + 1] = valor;
+  }
+
+  if (validas % 2 == 0) {
+    return (lecturas[validas / 2 - 1] + lecturas[validas / 2]) / 2.0;
+  }
+  return lecturas[validas / 2];
+}
+
+float calcularPorcentaje(float distancia) {
+  float porcentaje =
+    ((distancia - distanciaVacio) * 100.0) /
+    (distanciaLleno - distanciaVacio);
+
+  if (porcentaje < 0.0) {
+    porcentaje = 0.0;
+  } else if (porcentaje > 100.0) {
+    porcentaje = 100.0;
+  }
+  return porcentaje;
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // Configuración de entradas y salidas
+  pinMode(trigPin, OUTPUT);
+  pinMode(echoPin, INPUT);
+  pinMode(ledVerde, OUTPUT);
+  pinMode(ledAmarillo, OUTPUT);
+  pinMode(ledRojo, OUTPUT);
+  pinMode(buzzerPin, OUTPUT);
+
+  // Inicializar la pantalla LCD
+  lcd.init();
+  lcd.backlight();
+  
+  // Mensaje de bienvenida
+  lcd.setCursor(0, 0);
+  lcd.print("Monitor de Agua");
+  lcd.setCursor(0, 1);
+  lcd.print("  ESP32 - JSN   ");
+  delay(2000);
+  lcd.clear();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);
+
+  if (!WiFi.config(ipEstatica, gateway, subnet, dnsPrincipal)) {
+    Serial.println("Error al configurar la IP estatica");
+  }
+
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Conectando a WiFi ");
+  Serial.println(WIFI_SSID);
+}
+
+void loop() {
+  unsigned long ahora = millis();
+
+  wl_status_t estadoWifi = WiFi.status();
+  if (estadoWifi == WL_CONNECTED && estadoWifiAnterior != WL_CONNECTED) {
+    Serial.print("WiFi conectado. IP: ");
+    Serial.println(WiFi.localIP());
+  } else if (estadoWifi != WL_CONNECTED && estadoWifiAnterior == WL_CONNECTED) {
+    Serial.println("Conexion WiFi perdida");
+  }
+  estadoWifiAnterior = estadoWifi;
+
+  if (estadoWifi != WL_CONNECTED) {
+    conectarWifi();
+  }
+
+  if (ahora - ultimoCambioLCD >= intervaloLCDWifiMs) {
+    ultimoCambioLCD = ahora;
+    mostrarDistanciaLCD = !mostrarDistanciaLCD;
+  }
+
+  if (ahora - ultimoMuestreo >= intervaloLecturaMs) {
+    ultimoMuestreo = ahora;
+
+    float distanciaMediana = obtenerMediana();
+    if (distanciaMediana > 0.0) {
+      distanciaFiltrada = distanciaMediana;
+      lecturaValida = true;
+    } else {
+      lecturaValida = false;
+    }
+
+    float porcentaje = 0.0;
+    if (lecturaValida) {
+      porcentaje = calcularPorcentaje(distanciaFiltrada);
+    }
+
+    Serial.print("Distancia: ");
+    if (lecturaValida) {
+      Serial.print(distanciaFiltrada, 1);
+      Serial.print(" cm | Nivel: ");
+      Serial.print(porcentaje, 1);
+      Serial.println(" %");
+    } else {
+      Serial.println("sin lectura valida");
+    }
+
+    digitalWrite(ledVerde, LOW);
+    digitalWrite(ledAmarillo, LOW);
+    digitalWrite(ledRojo, LOW);
+    noTone(buzzerPin);
+    alarmaActiva = false;
+
+    if (!lecturaValida) {
+      lcd.setCursor(0, 0);
+      lcd.print("Sin lectura     ");
+      mostrarEstadoWifiLCD();
+    } else {
+      if (porcentaje >= 75.0) {
+        digitalWrite(ledVerde, HIGH);
+      } else if (porcentaje >= 35.0) {
+        digitalWrite(ledAmarillo, HIGH);
+      } else {
+        digitalWrite(ledRojo, HIGH);
+      }
+
+      actualizarFilaLCD();
+    }
+  }
+
+  if (lecturaValida && calcularPorcentaje(distanciaFiltrada) < 10.0) {
+    digitalWrite(ledRojo, HIGH);
+    if (ahora - ultimoCambioAlarma >= intervaloAlarmaMs) {
+      ultimoCambioAlarma = ahora;
+      alarmaActiva = !alarmaActiva;
+      if (alarmaActiva) {
+        tone(buzzerPin, 1000);
+      } else {
+        noTone(buzzerPin);
+      }
+    }
+  } else {
+    noTone(buzzerPin);
+    alarmaActiva = false;
+  }
+}
