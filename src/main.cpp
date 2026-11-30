@@ -1,8 +1,8 @@
 // Proyecto: Medidor de nivel de agua con alarma y pantalla LCD
-// Descripción: Este proyecto utiliza un sensor ultrasónico para medir el nivel de agua en un tanque y muestra la distancia y el nivel en porcentaje en una pantalla LCD. Además, tiene un sistema de alarma con un buzzer y LEDs que indican el nivel de agua. Un botón permite silenciar la alarma temporalmente.
+// Descripción: Mide el nivel de agua y lo muestra en una pantalla LCD, con alarma de buzzer y LEDs. Al iniciar, tres pulsadores permiten configurar las distancias vacío y lleno; GPIO 27 también silencia la alarma durante la medición.
 // Autor: Klaus Naumann
 // Fecha: 2024-06-15
-// Version: 0.3
+// Version: 0.4
 // Licencia: MIT License
 
 // Funcionalidades:
@@ -10,7 +10,9 @@
 // - Cálculo del nivel de agua en porcentaje
 // - Visualización de la distancia y el nivel en una pantalla LCD I2C
 // - Sistema de alarma con buzzer y LEDs (verde, amarillo, rojo)
-// - Botón para silenciar la alarma temporalmente
+// - Configuración inicial de las distancias vacío y lleno con tres pulsadores
+// - GPIO 27 acepta la configuración y silencia la alarma durante la medición
+// - Se agragaron 3 botones para configurar las distancias vacío y lleno, y un botón para aceptar la configuración. El botón de GPIO 27 silencia la alarma durante la medición.
 
 
 
@@ -24,9 +26,13 @@ const int LED_VERDE = 19;
 const int LED_AMARILLO = 23;
 const int LED_ROJO = 4;
 const int BUZZER = 15;
-const int BOTON_SILENCIO = 27;
-const float DISTANCIA_VACIO_CM = 40.0;
-const float DISTANCIA_LLENO_CM = 3.0;
+const int BOTON_INCREMENTAR = 25;
+const int BOTON_DISMINUIR = 26;
+const int BOTON_ACEPTAR_SILENCIO = 27;
+const float DISTANCIA_MAXIMA_CONFIG_CM = 400.0;
+const float PASO_CONFIG_CM = 1.0;
+float DISTANCIA_VACIO_CM = 40.0;
+float DISTANCIA_LLENO_CM = 3.0;
 const unsigned long INTERVALO_PARPADEO_MS = 500;
 const unsigned long ANTIRREBOTE_BOTON_MS = 30;
 
@@ -41,7 +47,7 @@ bool botonPresionado = false;
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
 void actualizarBotonSilencio() {
-  bool lecturaBoton = digitalRead(BOTON_SILENCIO) == LOW;
+  bool lecturaBoton = digitalRead(BOTON_ACEPTAR_SILENCIO) == LOW;
   unsigned long ahora = millis();
 
   if (lecturaBoton != lecturaAnteriorBoton) {
@@ -60,6 +66,75 @@ void actualizarBotonSilencio() {
         Serial.println("Buzzer silenciado");
       }
     }
+  }
+}
+
+bool detectarPulsacion(int pin) {
+  if (digitalRead(pin) != LOW) {
+    return false;
+  }
+
+  delay(ANTIRREBOTE_BOTON_MS);
+  if (digitalRead(pin) != LOW) {
+    return false;
+  }
+
+  while (digitalRead(pin) == LOW) {
+    delay(10);
+  }
+  delay(ANTIRREBOTE_BOTON_MS);
+  return true;
+}
+
+void mostrarConfiguracion(bool editarVacio) {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(editarVacio ? "Configurar VACIO" : "Configurar LLENO");
+  lcd.setCursor(0, 1);
+  lcd.print(editarVacio ? DISTANCIA_VACIO_CM : DISTANCIA_LLENO_CM, 1);
+  lcd.print(" cm +/- OK");
+}
+
+void configurarDistancias() {
+  bool editarVacio = true;
+  mostrarConfiguracion(editarVacio);
+  Serial.println("Configuracion de distancias:");
+  Serial.println("GPIO25: incrementar, GPIO26: disminuir, GPIO27: aceptar");
+
+  while (true) {
+    if (detectarPulsacion(BOTON_INCREMENTAR)) {
+      if (editarVacio &&
+          DISTANCIA_VACIO_CM < DISTANCIA_MAXIMA_CONFIG_CM) {
+        DISTANCIA_VACIO_CM += PASO_CONFIG_CM;
+      } else if (!editarVacio &&
+                 DISTANCIA_LLENO_CM < DISTANCIA_VACIO_CM - PASO_CONFIG_CM) {
+        DISTANCIA_LLENO_CM += PASO_CONFIG_CM;
+      }
+      mostrarConfiguracion(editarVacio);
+    } else if (detectarPulsacion(BOTON_DISMINUIR)) {
+      if (editarVacio &&
+          DISTANCIA_VACIO_CM > DISTANCIA_LLENO_CM + PASO_CONFIG_CM) {
+        DISTANCIA_VACIO_CM -= PASO_CONFIG_CM;
+      } else if (!editarVacio && DISTANCIA_LLENO_CM > PASO_CONFIG_CM) {
+        DISTANCIA_LLENO_CM -= PASO_CONFIG_CM;
+      }
+      mostrarConfiguracion(editarVacio);
+    } else if (detectarPulsacion(BOTON_ACEPTAR_SILENCIO)) {
+      if (editarVacio) {
+        editarVacio = false;
+        mostrarConfiguracion(editarVacio);
+      } else {
+        Serial.print("Distancia vacio aceptada: ");
+        Serial.print(DISTANCIA_VACIO_CM, 1);
+        Serial.println(" cm");
+        Serial.print("Distancia lleno aceptada: ");
+        Serial.print(DISTANCIA_LLENO_CM, 1);
+        Serial.println(" cm");
+        lcd.clear();
+        return;
+      }
+    }
+    delay(10);
   }
 }
 
@@ -97,10 +172,13 @@ void setup() {
   pinMode(LED_AMARILLO, OUTPUT);
   pinMode(LED_ROJO, OUTPUT);
   pinMode(BUZZER, OUTPUT);
-  pinMode(BOTON_SILENCIO, INPUT_PULLUP);
+  pinMode(BOTON_INCREMENTAR, INPUT_PULLUP);
+  pinMode(BOTON_DISMINUIR, INPUT_PULLUP);
+  pinMode(BOTON_ACEPTAR_SILENCIO, INPUT_PULLUP);
   Wire.begin(21, 22);
   lcd.init();
   lcd.backlight();
+  configurarDistancias();
   lcd.setCursor(0, 0);
   lcd.print("Dist: -- cm");
   lcd.setCursor(0, 1);
