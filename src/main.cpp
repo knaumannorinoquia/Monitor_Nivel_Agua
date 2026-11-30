@@ -10,9 +10,11 @@
 // - Cálculo del nivel de agua en porcentaje
 // - Visualización de la distancia y el nivel en una pantalla LCD I2C
 // - Sistema de alarma con buzzer y LEDs (verde, amarillo, rojo)
+// - LED verde intermitente cuando se detecta un aumento reciente del nivel
 // - Configuración inicial de las distancias vacío y lleno con tres pulsadores
 // - GPIO 27 acepta la configuración y silencia la alarma durante la medición
 // - Se agragaron 3 botones para configurar las distancias vacío y lleno, y un botón para aceptar la configuración. El botón de GPIO 27 silencia la alarma durante la medición.
+// - El led verde parpadeará cuando se detecte un aumento reciente del nivel, indicando que el nivel está subiendo. Esto es útil para monitorear el llenado del tanque y detectar cambios en tiempo real.
 
 
 
@@ -35,14 +37,22 @@ float DISTANCIA_VACIO_CM = 40.0;
 float DISTANCIA_LLENO_CM = 3.0;
 const unsigned long INTERVALO_PARPADEO_MS = 500;
 const unsigned long ANTIRREBOTE_BOTON_MS = 30;
+const unsigned long TIEMPO_RETENCION_LLENADO_MS = 1500;
+const float UMBRAL_INCREMENTO_NIVEL_PCT = 5.0;
 
 unsigned long ultimoCambioAlarma = 0;
 unsigned long ultimoCambioLecturaBoton = 0;
+unsigned long ultimoIncrementoNivel = 0;
+unsigned long ultimoCambioLedVerde = 0;
 bool alarmaEncendida = false;
 bool nivelCriticoActual = false;
 bool buzzerSilenciado = false;
 bool lecturaAnteriorBoton = false;
 bool botonPresionado = false;
+bool nivelAnteriorDisponible = false;
+bool llenadoDetectado = false;
+bool ledVerdeIntermitente = false;
+float nivelAnteriorPorcentaje = 0.0;
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
@@ -164,6 +174,41 @@ void actualizarAlarma(bool nivelCritico, bool ledRojoFijo) {
   digitalWrite(LED_ROJO, alarmaEncendida ? HIGH : LOW);
 }
 
+void actualizarLedVerde(float nivelPorcentaje) {
+  unsigned long ahora = millis();
+  bool aumentoDetectado =
+      nivelAnteriorDisponible &&
+      nivelPorcentaje > nivelAnteriorPorcentaje + UMBRAL_INCREMENTO_NIVEL_PCT;
+
+  if (aumentoDetectado) {
+    ultimoIncrementoNivel = ahora;
+    if (!llenadoDetectado) {
+      llenadoDetectado = true;
+      ledVerdeIntermitente = true;
+      ultimoCambioLedVerde = ahora;
+    }
+  }
+
+  nivelAnteriorPorcentaje = nivelPorcentaje;
+  nivelAnteriorDisponible = true;
+
+  if (llenadoDetectado &&
+      ahora - ultimoIncrementoNivel > TIEMPO_RETENCION_LLENADO_MS) {
+    llenadoDetectado = false;
+  }
+
+  if (llenadoDetectado) {
+    if (ahora - ultimoCambioLedVerde >= INTERVALO_PARPADEO_MS) {
+      ultimoCambioLedVerde = ahora;
+      ledVerdeIntermitente = !ledVerdeIntermitente;
+    }
+    digitalWrite(LED_VERDE, ledVerdeIntermitente ? HIGH : LOW);
+  } else {
+    ledVerdeIntermitente = nivelPorcentaje >= 70.0;
+    digitalWrite(LED_VERDE, ledVerdeIntermitente ? HIGH : LOW);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(TRIG, OUTPUT);
@@ -206,6 +251,8 @@ void loop() {
     lcd.print("Sin lectura");
     lcd.setCursor(0, 1);
     lcd.print("Nivel: ---%");
+    nivelAnteriorDisponible = false;
+    llenadoDetectado = false;
     digitalWrite(LED_VERDE, LOW);
     digitalWrite(LED_AMARILLO, LOW);
     actualizarAlarma(false, false);
@@ -228,7 +275,7 @@ void loop() {
     lcd.print(nivelPorcentaje, 1);
     lcd.print("%");
 
-    digitalWrite(LED_VERDE, nivelPorcentaje >= 70.0 ? HIGH : LOW);
+    actualizarLedVerde(nivelPorcentaje);
     digitalWrite(LED_AMARILLO,
                  nivelPorcentaje >= 25.0 && nivelPorcentaje < 70.0 ? HIGH : LOW);
     Serial.print("Nivel: ");
