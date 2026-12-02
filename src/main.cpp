@@ -1,8 +1,8 @@
 // Proyecto: Medidor de nivel de agua con alarma y pantalla LCD
 // Descripción: Mide el nivel de agua y lo muestra en una pantalla LCD, con alarma de buzzer y LEDs. Al iniciar, tres pulsadores permiten configurar las distancias vacío y lleno; GPIO 27 también silencia la alarma durante la medición.
 // Autor: Klaus Naumann
-// Fecha: 2024-06-15
-// Version: 0.6
+// Fecha: 2/12/2026
+// Version: 0.7
 // Licencia: MIT License
 
 // Funcionalidades:
@@ -16,6 +16,9 @@
 // - API HTTP por WiFi para consultar el nivel actual desde una app Android
 // - Se agragaron 3 botones para configurar las distancias vacío y lleno, y un botón para aceptar la configuración. El botón de GPIO 27 silencia la alarma durante la medición.
 // - El led verde parpadeará cuando se detecte un aumento reciente del nivel, indicando que el nivel está subiendo. Esto es útil para monitorear el llenado del tanque y detectar cambios en tiempo real.
+// - Se agregó un botón de silenciar la alarma (GPIO 27) que permite al usuario silenciar la alarma durante la medición, evitando molestias innecesarias. Esto es útil cuando se está monitoreando el nivel y no se desea que la alarma suene constantemente.
+// - Se actualizó la API HTTP para que devuelva un JSON con el nivel de agua y la distancia medida, permitiendo a las aplicaciones externas obtener información en tiempo real sobre el estado del tanque de agua.
+
 
 
 
@@ -88,9 +91,7 @@ void responderNivel() {
 
 void iniciarWifiApi() {
   servidor.on("/api/nivel", HTTP_GET, responderNivel);
-  servidor.on("/", HTTP_GET, []() {
-    servidor.send(200, "text/plain", "API de nivel: GET /api/nivel");
-  });
+  servidor.on("/", HTTP_GET, responderNivel);
   servidor.onNotFound([]() {
     servidor.send(404, "application/json", "{\"error\":\"no_encontrado\"}");
   });
